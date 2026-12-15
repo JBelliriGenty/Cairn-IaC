@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.13.0 (2026-12-15)
+
+- **Calendar** view: what runs by itself and when. Cairn IaC finds the
+  systemd timers (`OnCalendar=`, `OnUnitActiveSec=`) and cron jobs of the
+  roles and playbooks, fills `{{ var }}` from the role defaults and
+  `group_vars/all`, `{{ item }}` from the task's `loop:`, reads a simple
+  `when:` per host, and places each on the hosts of the plays that run it.
+  A new `schedules_file` (YAML, in the repository) adds what is set
+  elsewhere (a Proxmox backup job, a CI cron, the distribution's timers as
+  a hidden "system" layer) and facts about the others (`target`,
+  `duration`, `category`).
+- Times are converted from each host's clock zone (`timezones`, by host or
+  group) to `display_timezone`, summer time included, over the next 7
+  days: a 24 h band per host for daily runs, the week for the others, a
+  list for what runs every hour or more often, and every schedule with its
+  rule, file and line.
+- **Overlaps**: a run that starts while another one with a known
+  `duration` runs on the same host or the same `target`.
+- `live_schedules_file`: the real timers (`systemctl list-timers -o json`)
+  and Proxmox backup jobs (`pvesh get /cluster/backup`), refreshed by a
+  timer of yours. The view shows the real next and last runs; Drift lists
+  `schedule_unknown`, `schedule_missing`, `schedule_no_playbook`,
+  `schedule_differs` and `live_schedules:stale`.
+- `GET /api/schedule`: the view's data as JSON (signed-in user, or the
+  `export_token_file` token); `schedule` is also in `--json` and
+  `/api/export`.
+- `schedules_file`, `timezones` and `display_timezone` are also read from
+  `.cairn-iac.json`.
+- Playbook host patterns now apply `!host` exclusions
+  (`lxc:bare_metal:!nas`); `&group` is still skipped.
+- Needs Python 3.9+ and the tz database (the Docker image adds `tzdata`).
+
 ## 1.12.0 (2026-11-28)
 
 - `bare_metal_group` takes one group name or a list of groups. A machine

@@ -9,6 +9,7 @@ explains what the page shows; this page is what you edit.
 | token files (`summary_token_file`, `export_token_file`, `forge_token_file`) | you | one secret per file, never in the config |
 | `.cairn-iac.json` (`repo_settings`), in the IaC repository | you, or the server's Accept button | the settings CI must see too |
 | `renovate.json` (`renovate_file`), in the IaC repository | you, Renovate, or the Updates view | which updates merge by themselves |
+| `schedules.yml` (`schedules_file`), in the IaC repository | you | schedules set outside the roles and playbooks, for the Calendar view |
 | `<data_dir>/settings.json` | the server's Settings page | the page and repository settings, once the server runs |
 | other files in `data_dir` | the server | deploy key, `known_hosts`, the clone |
 
@@ -57,6 +58,9 @@ Every key is optional.
 | `accepted_findings` | object | `{}` | finding id → reason, see [Drift findings](#drift-findings) |
 | `repo_settings` | path | `".cairn-iac.json"` | see [The repository's settings file](#the-repositorys-settings-file); empty: none |
 | `renovate_file` | path | `"renovate.json"` | the Updates view; empty: no view |
+| `schedules_file` | path | `""` | YAML file of schedules set outside the roles and playbooks (a hypervisor backup job, a CI cron, the distribution's own timers), see [The schedules file](#the-schedules-file); empty: roles and playbooks only. Also a key of the repository settings file |
+| `timezones` | object | `{"default": "UTC"}` | the zone each host's clock runs in, by host, then by group (in this order), else `default`: a timer or cron time without a zone is in it. Also a key of the repository settings file |
+| `display_timezone` | string | `"UTC"` | the zone the Calendar shows times in (tz database name, `Europe/Paris`); summer time is handled. Also a key of the repository settings file |
 | `workflow` | object | `{}` | see [`workflow`](#workflow) |
 | `note` | `{"title", "text"}` | none | an extra card on the overview; `` `code` `` in `text` is shown as code; no `text`: no card |
 | `links` | object | `{}` | see [`links`](#links) |
@@ -153,8 +157,9 @@ Read from `config.json` only, never from the page.
 | `require_groups` | list | `[]` | the user needs one of these groups; empty: any user |
 | `ssh_key` | path | `""` | private key for the remote (its `.pub` beside it); empty: one is made in `data_dir` |
 | `summary_token_file` | path | `""` | opens `GET /api/summary` to dashboards; empty: closed |
-| `export_token_file` | path | `""` | opens `GET /api/export` (the `--json` model) to read-only aggregators such as Cairn Map; empty: closed |
+| `export_token_file` | path | `""` | opens `GET /api/export` (the `--json` model) and `GET /api/schedule` (the Calendar's data) to read-only aggregators such as Cairn Map; empty: closed |
 | `guest_nodes_file` | path | `""` | JSON saying where each guest runs now: the output of `pvesh get /cluster/resources --type vm --output-format json`, or `{"201": "pve2"}`; wins over Tofu's `node_name` (HA, migrations); you keep it fresh (a timer); empty or unreadable: the declared nodes |
+| `live_schedules_file` | path | `""` | JSON of the real timers, kept fresh by you (a timer): `{"collected": <epoch seconds>, "hosts": {"<host>": <output of systemctl list-timers --all -o json> or {"error": "..."}}, "backup": <output of pvesh get /cluster/backup --output-format json> or null}`. The Calendar shows the real next and last runs; Drift lists what runs undescribed and the other way round (`schedule_*`); empty: off |
 | `forge_api` | URL | `""` | Forgejo/Gitea API (`https://git.example/api/v1`) |
 | `forge_repo` | string | `""` | `owner/repo` |
 | `forge_token_file` | path | `""` | a token that reads the repository; the three `forge_` keys set: open Renovate pull requests listed in Updates |
@@ -186,8 +191,10 @@ Its keys win over `config.json` and over the server's settings, so
 | `require_description` | bool |
 | `host_table` | string |
 | `bare_metal_group` | string, or list of strings |
+| `schedules_file`, `display_timezone` | string |
+| `timezones` | object, string → string |
 
-Only these seven keys are read; any other is ignored. A key of the wrong
+Only these ten keys are read; any other is ignored. A key of the wrong
 type is left out (the setting from the config stays) and the file shows as
 a `repo_settings:.cairn-iac.json` warning; so does a file that is not a
 JSON object. A missing file is fine. A path that leaves the repository
@@ -196,6 +203,54 @@ JSON object. A missing file is fine. A path that leaves the repository
 The server's Accept button writes `accepted_findings` in this file, as a
 commit like any edit (a pull request in `agit` or `branch` mode: the
 acceptance counts once merged).
+
+## The schedules file
+
+The Calendar view finds by itself, in the roles (`tasks/*.yml`,
+`templates/*.timer*`) and the playbooks:
+
+- `OnCalendar=` and `OnUnitActiveSec=` lines (a systemd timer written by
+  `copy`, `template` or a `.timer` template); the unit name comes from the
+  nearest `name: x.timer` or `dest: …/x.timer` above it;
+- `ansible.builtin.cron` tasks (`state: absent` left out), and files
+  copied into `/etc/cron.{hourly,daily,weekly,monthly}/` (Debian's
+  `/etc/crontab` times).
+
+`{{ var }}` is filled from the role's `defaults/` and `vars/` and the
+inventory's `group_vars/all`; `{{ item.x }}` from the task's `loop:`. A
+simple `when:` on the task (`var`, `not var`, `| bool`, `| default(x)`,
+`| length > 0`) is read per host, with its `host_vars` and `group_vars`. The
+hosts are those of the plays that run the role (a play running only
+`tasks_from: x` of a role gets that file only). A role no playbook runs
+shows under "no playbook".
+
+What none of this finds goes in `schedules_file` (YAML):
+
+```yaml
+schedules:
+  - name: vzdump-nightly       # unit, job or task name
+    hosts: cluster             # Ansible pattern ("!" takes out); another word is its own row
+    calendar: "02:00"          # systemd OnCalendar; or cron: "0 2 * * *"
+    timezone: Europe/Paris     # else the host's zone (timezones)
+    category: backups          # updates, backups, certificates, reports, maintenance, other
+    target: backup-server      # what it touches elsewhere: overlaps are looked for on it too
+    duration: 30               # minutes a run takes: only a job with one counts as running
+    vzdump: vzdump-nightly     # a Proxmox backup job id: compared with live_schedules_file
+    description: Backup of every guest
+  - {name: apt-daily, hosts: all, calendar: "*-*-* 6,18:00", timer: true, layer: system}
+annotations:                   # facts about schedules found in the repository, by name
+  backup: {target: backup-server, duration: 20}
+```
+
+`timer: true` says the entry is a systemd timer of that name: with
+`live_schedules_file`, it is looked for on the hosts read. `layer: system`
+hides the entry until "System layer" is ticked. `note` adds a line to its
+tooltip. The category, when not given, comes from words in the name.
+
+An **overlap** is a run that starts while another one runs on the same
+host or the same `target`, over the 7 days shown. A job runs `duration`
+minutes; one without a `duration` only counts at its starting minute, so
+two short jobs started together are no news. The system layer is left out.
 
 ## Drift findings
 
@@ -217,6 +272,14 @@ greyed, and `--check` no longer fails on it.
 | `memory_pressure:<node>` | warn | with `guest_nodes_file` (Proxmox's list): the node's running guests use over 90% of its declared memory; replaces `over_allocated:<node>:memory` |
 | `repo_settings:<file>` | warn | the repository's settings file cannot be used |
 | `guest_nodes:stale` | warn | `guest_nodes_file` is missing or was written over an hour ago: what refreshes it has stopped |
+| `schedules_file:<file>` | warn | the schedules file cannot be used (not YAML, `schedules` not a list) |
+| `schedule_missing:cluster:<job>` | warn | with `live_schedules_file`: a backup job of the schedules file (`vzdump:`) the hypervisor does not have |
+| `schedule_differs:cluster:<job>` | warn | the hypervisor runs that backup job on another schedule than the file says |
+| `schedule_unknown:cluster:<job>` | warn | the hypervisor runs a backup job nothing describes |
+| `live_schedules:stale` | warn | `live_schedules_file` was written over 3 hours ago |
+| `schedule_missing:<host>:<timer>` | info | a timer the repository gives a host that was read, but the host does not have it |
+| `schedule_unknown:<host>:<timer>` | info | a timer running on a host that was read, which neither the repository nor the schedules file describes |
+| `schedule_no_playbook:<host>:<timer>` | info | a timer running on a host, described in a role that no playbook runs |
 | `not_in_tofu:<machine>` | info | an inventory host no Tofu block creates |
 | `no_playbook:<machine>` | info | an inventory host no playbook targets |
 | `firewall_no_options:<machine>` | info | rules without a firewall options resource |
@@ -237,7 +300,7 @@ it takes its default (not the config's value).
 Settings checks what it saves: names for `generic_playbooks`,
 `required_roles` and the nodes, `vcpu_ratio` from 1 to 64, a reason (200
 characters at most) for each accepted finding, repository paths without a
-leading `/` nor `..`, `repo_settings` and `renovate_file` ending in
+leading `/` nor `..`, `schedules_file` ending in `.yml` or `.yaml`, `timezones` zone names, `repo_settings` and `renovate_file` ending in
 `.json`, `git.mode` among the three, `git.depth` from 1 to 100000.
 
 You can edit it by hand: stop the server, edit, start it again. To go back

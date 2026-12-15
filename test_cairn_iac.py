@@ -723,6 +723,114 @@ api = {"/repos/o/r/pulls?state=open&limit=50": [
 prs = ci.renovate_prs(api.__getitem__, "o/r")
 assert [(p["number"], p["automerge"], p["ci"], p["labels"]) for p in prs] == [(9, True, "success", ["renovate"])], prs
 
+# ---- 1.13.0: Calendar (schedules) ----
+import copy, datetime as dt, time
+P, C, W = ci.parse_calendar, ci.parse_cron, ci.when_holds
+assert P("*-*-* 02:30:00 Europe/Paris") == {"days": None, "dom": None, "months": None, "times": [[2, 30]], "tz": "Europe/Paris"}
+assert P("Mon..Sat *-*-* 02:50")["days"] == [0, 1, 2, 3, 4, 5] and P("Sun..Tue 01:00")["days"] == [0, 1, 6]
+assert P("Sun *-*-01..07 01:30")["dom"] == list(range(1, 8)) and P("Sun *-*-01..07 01:30")["days"] == [6]
+assert P("*:0/5") == {"every": 5} and P("5min") == {"every": 5} and P("30s") == {"every": 0.5} and P("hourly") == {"every": 60} and P("1d") == {"every": 1440}
+assert P("*-*-* 6,18:00")["times"] == [[6, 0], [18, 0]] and P("weekly")["days"] == [0] and P("daily")["times"] == [[0, 0]]
+assert P("*-*-* 07..23:30")["times"][0] == [7, 30] and len(P("*-*-* 07..23:30")["times"]) == 17
+assert P("nonsense") is None and P("Fooday 02:00") is None and P("{{ x }}") is None
+assert C("*/10 * * * *") == {"every": 10} and C("5-59/10 * * * *") == {"every": 10} and C("17 * * * *") == {"every": 60}
+assert C("15 4 * * 0")["days"] == [6] and C("0 0 1 * *")["dom"] == [1] and C("@daily")["times"] == [[0, 0]]
+assert C("@reboot") is None and C("0 2 * * mon") is None and C("1 2 3") is None
+assert ci.render_vars("{{ a }}-{{ item.1 }}", {"a": "x", "item": ["u", "timer"]}) == "x-timer"
+assert ci.render_vars("{{ item.name | lower }}", {"item": {"name": "Immich"}}) == "immich"
+assert ci.render_vars("{{ b | default('7') }}", {}) == "7" and ci.render_vars("{{ missing }}", {}) is None
+assert ci.render_vars("{{ a }}", {"a": "{{ b }}", "b": "02:00"}) == "02:00" and ci.render_vars("{{ a | regex_replace('x') }}", {"a": "y"}) is None
+assert W("docker_builder | default(false) | bool", {}) is False and W("docker_builder | default(false) | bool", {"docker_builder": True}) is True
+assert W("fans | length > 0", {"fans": []}) is False and W("fans | length > 0", {"fans": ["ec"]}) is True
+assert W("not x", {"x": "yes"}) is False and W("a == b", {}) is None and W("y", {}) is None
+assert ci.resolve_hosts("all:!web", {"guests": ["db", "web"]}, ["db", "pve1", "web"]) == ["db", "pve1"]
+# the zone of each host's clock: host, then group in the setting's order, then default
+tzc = {"timezones": {"db": "Asia/Tokyo", "guests": "Europe/Paris", "default": "UTC"}}
+assert [ci.host_zone(tzc, h, {"guests": ["db", "web"]}) for h in ("db", "web", "pve1")] == ["Asia/Tokyo", "Europe/Paris", "UTC"]
+# summer time: 02:30 UTC is 04:30 in Paris in July and 03:30 in December; a weekly run lands on its day
+par = ci.zone("Europe/Paris")
+assert ci.occurrences(P("02:30"), "UTC", par, dt.datetime(2026, 7, 1, tzinfo=par), days=1) == ["2026-07-01T04:30"]
+assert ci.occurrences(P("02:30"), "UTC", par, dt.datetime(2026, 12, 1, tzinfo=par), days=1) == ["2026-12-01T03:30"]
+assert ci.occurrences(P("Sun 03:00"), "Europe/Paris", par, dt.datetime(2026, 12, 14, tzinfo=par)) == ["2026-12-20T03:00"]
+assert ci.occurrences(P("Sun *-*-01..07 01:00"), "Europe/Paris", par, dt.datetime(2026, 12, 14, tzinfo=par)) == []
+# the example: a role timer on every host of its play, a Proxmox job from schedules.yml, their overlap on the shared target
+s = data["schedule"]
+assert s["timezone"] == "Europe/Paris" and s["file"] == "schedules.yml" and not s["error"]
+recs = {r["id"]: r for r in s["records"]}
+assert {k for k in recs if k.startswith("backup@")} == {"backup@db", "backup@pve1", "backup@pve2", "backup@web"}
+b1, bw, vz = recs["backup@pve1"], recs["backup@web"], recs["vzdump-nightly@cluster"]
+assert (b1["file"], b1["line"], b1["kind"], b1["tz"], b1["target"], b1["duration"]) == \
+       ("ansible/roles/base/templates/backup.timer.j2", 6, "calendar", "Europe/Paris", "backup-server", 20), b1
+assert bw["tz"] == "UTC" and len(bw["occurrences"]) == 7 and all(o[11:] in ("03:00", "04:00") for o in bw["occurrences"])
+assert all(o[11:] == "02:00" for o in b1["occurrences"] + vz["occurrences"]) and vz["source"] == "file" and vz["vzdump"] == "vzdump-nightly"
+assert recs["apt-daily@web"]["layer"] == "system" and "apt-daily@printer" not in recs and recs["apt-daily@web"]["category"] == "updates"
+assert sorted((o["a"], o["b"], o["on"], o["times"]) for o in s["overlaps"]) == [
+    ("vzdump-nightly@cluster", "backup@pve1", ["backup-server"], 7), ("vzdump-nightly@cluster", "backup@pve2", ["backup-server"], 7)], s["overlaps"]
+# a timer and a cron job in a task file: name from dest, loop items, `when:`, state absent
+text = """- name: Units
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/sweep.{{ item.key }}"
+    content: "{{ item.value }}"
+  loop: "{{ units | dict2items }}"
+  vars:
+    units:
+      timer: |
+        [Timer]
+        OnCalendar={{ sweep_at }}
+  when: sweep_on | bool
+- name: Per app
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/{{ item.name | lower }}-check.timer"
+    content: |
+      Description=Check {{ item.name }}
+      OnCalendar=Mon 09:00
+  loop: "{{ apps }}"
+- name: Old job
+  ansible.builtin.cron: {name: old, minute: "0", hour: "1", state: absent}
+- name: Purge
+  ansible.builtin.cron: {name: purge, minute: "*/{{ every }}"}
+"""
+sc = {"sweep_at": "03:00", "apps": [{"name": "Foo"}, {"name": "Bar"}], "every": 15}
+assert [(n, sp, w) for n, sp, _, _, _, w in ci.timers_in(text, sc)] == [("sweep", "03:00", "sweep_on | bool"), ("foo-check", "Mon 09:00", ""), ("bar-check", "Mon 09:00", "")]
+assert [(n, sp) for n, sp, _, _ in ci.crons_in(text, sc)] == [("purge", "*/15 * * * *")]
+# the real timers: next and last runs, and the gaps both ways
+live = {"collected": time.time(), "hosts": {"pve1": [{"unit": "backup.timer", "next": 1797400000000000, "last": 0}, {"unit": "stray.timer", "next": 0},
+                                                     {"unit": "apt-daily.timer", "next": 1}],
+                                            "pve2": [], "web": {"error": "unreachable"}},
+        "backup": [{"id": "vzdump-nightly", "schedule": "03:00", "next-run": 1797400000, "enabled": 1}, {"id": "manual-job", "schedule": "sun 01:00"}]}
+sch = copy.deepcopy(s)
+got = {f["id"]: f["severity"] for f in ci.apply_live(sch, live, "Europe/Paris")}
+assert got == {"schedule_unknown:pve1:stray": "info", "schedule_missing:pve2:backup": "info", "schedule_differs:cluster:vzdump-nightly": "warn",
+               "schedule_unknown:cluster:manual-job": "warn"}, got
+r2 = {r["id"]: r for r in sch["records"]}
+assert r2["backup@pve1"]["live"]["next"] and r2["backup@pve1"]["live"]["last"] == "" and r2["backup@pve2"]["live"] == {"missing": True}
+assert r2["backup@web"]["live"] is None and sch["live"]["reached"] == ["pve1", "pve2"] and sch["live"]["unreached"] == ["web"]
+assert "live_schedules:stale" in {f["id"] for f in ci.apply_live(copy.deepcopy(s), {**live, "collected": 0}, "UTC")}
+# the same through the page model: live_schedules_file read, findings joined to Drift
+with tempfile.TemporaryDirectory() as tmp:
+    lf = pathlib.Path(tmp) / "live.json"
+    lf.write_text(json.dumps(live), encoding="utf-8")
+    cfgl = ci.load_config(HERE / "example/cairn-iac.json")
+    m = ci.collect({**cfgl, "live_schedules_file": str(lf)}, (cfgl["base"] / cfgl["repo"]).resolve())
+    assert {"schedule_differs:cluster:vzdump-nightly", "schedule_unknown:pve1:stray"} <= {f["id"] for f in m["findings"]}
+    assert m["schedule"]["live"]["reached"] == ["pve1", "pve2"]
+    bad = pathlib.Path(tmp) / "repo"
+    shutil.copytree(HERE / "example", bad)
+    (bad / "schedules.yml").write_text("schedules: {not: a list}\n", encoding="utf-8")
+    cfgb = ci.load_config(bad / "cairn-iac.json")
+    assert "schedules_file:schedules.yml" in {f["id"] for f in ci.collect(cfgb, (cfgb["base"] / cfgb["repo"]).resolve())["findings"]}
+assert 'data-view="schedule"' in page and "renderSchedule" in page
+# second review: month kept, cron day OR weekday refused, category a known word, bad values do not break the page
+assert P("*-12-01 03:00")["months"] == [12] and P("*-13-01 03:00") is None and C("0 1 1 * 0") is None and C("*/0 * * * *") is None and P("*:0/0") is None
+assert ci.category("x", "", 'x" onmouseover="alert(1)') == "other" and ci.category("x", "", "backups") == "backups"
+with tempfile.TemporaryDirectory() as tmp:
+    odd = pathlib.Path(tmp) / "repo"
+    shutil.copytree(HERE / "example", odd)
+    (odd / "schedules.yml").write_text("schedules:\n  - {name: j, hosts: web, calendar: '02:00', duration: 10 min}\nannotations: {backup: backups}\n", encoding="utf-8")
+    cfgo = ci.load_config(odd / "cairn-iac.json")
+    so = ci.collect(cfgo, (cfgo["base"] / cfgo["repo"]).resolve())["schedule"]
+    assert not so["error"] and {r["id"]: r["duration"] for r in so["records"]}["j@web"] == 0
+
 assert ci.favicon().startswith(b"\x89PNG")  # served at /favicon.ico
 
 # every key the code reads is in the configuration reference

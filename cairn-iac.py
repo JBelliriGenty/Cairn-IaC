@@ -9,7 +9,7 @@ its guest firewall, and the Ansible roles it receives (with their task names).
     python3 cairn-iac.py -c cairn-iac.json --check [--json] # drift list, exit 1 on a warning (CI)
     python3 cairn-iac.py -c cairn-iac.json --json           # the whole model as JSON, for other tools
 
-Needs Python 3.8+ and PyYAML (Debian: python3-yaml); the server also needs git
+Needs Python 3.9+ (and the tz database for the Calendar view: Debian tzdata, Alpine tzdata) and PyYAML (Debian: python3-yaml); the server also needs git
 (and ssh for an ssh:// remote). Never runs tofu or ansible.
 """
 import argparse, base64, difflib, hmac, http.server, ipaddress, json, os, pathlib, re, shutil, ssl, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request
@@ -58,6 +58,12 @@ DEFAULTS = {
     "require_description": False,
     # The repository's Renovate config: the Updates view shows and edits which update types merge themselves. Empty: no view.
     "renovate_file": "renovate.json",
+    # Calendar view: a repo-relative YAML file of schedules set outside the roles and playbooks (a hypervisor backup job,
+    # a CI cron, the distribution's own timers) and facts about the others (target, duration, category). Empty: roles only.
+    "schedules_file": "",
+    # The zone each host's clock runs in (a time without a zone in a timer or a cron line is in it): by host, then by group,
+    # in this order, else "default". display_timezone: the zone the Calendar shows times in (summer time handled).
+    "timezones": {"default": "UTC"}, "display_timezone": "UTC",
     "workflow": {},
     # Server only: where new guest firewall rules go in a firewall module.
     "firewall_lists": {"in": "inbound_rules", "out": "outbound_rules"},
@@ -88,6 +94,10 @@ SERVER = {
     # (`pvesh get /cluster/resources --type vm --output-format json`) or {guest id: node}. It wins over Tofu's node_name,
     # which HA and migrations leave behind. Empty, missing or unreadable: the declared nodes.
     "guest_nodes_file": "",
+    # A JSON file of the real timers, kept fresh by you (a timer): {"collected": epoch seconds, "hosts": {host: the output of
+    # `systemctl list-timers --all -o json`, or {"error": ...}}, "backup": `pvesh get /cluster/backup` JSON or null}. The
+    # Calendar shows the real next and last runs; Drift lists what runs undescribed and the other way round. Empty: off.
+    "live_schedules_file": "",
 }
 VM_RESOURCES = ("proxmox_virtual_environment_vm", "proxmox_virtual_environment_container")
 FW_RESOURCE = "proxmox_virtual_environment_firewall_rules"
@@ -297,19 +307,23 @@ def put_host_table(text, lines):
     return text[:i + len(b)] + "\n".join(rest[:at] + list(lines) + rest[at:]) + text[j:]
 
 
+def resolve_hosts(pattern, groups, allhosts):
+    """The hosts an Ansible pattern names: groups and hosts joined, then "!x" taken out (1.13.0).
+    ponytail: "&group" intersections are skipped, not applied."""
+    out, minus = set(), set()
+    for p in re.split(r"[,:]", str(pattern or "")):
+        p = p.strip()
+        if not p or p[0] == "&":
+            continue
+        dest, p = (minus, p[1:]) if p[0] == "!" else (out, p)
+        dest |= set(allhosts) if p in ("all", "*") else set(groups.get(p, [p]))
+    return sorted(out - minus)
+
+
 def read_ansible(cfg, repo):
     groups, direct, ips = read_inventory((repo / cfg["inventory"]).read_text(encoding="utf-8"))
     allhosts = sorted(ips)
-
-    def resolve(pattern):
-        # ponytail: "!host" and "&group" patterns are skipped, not applied.
-        out = set()
-        for p in re.split(r"[,:]", str(pattern or "")):
-            p = p.strip()
-            if not p or p[0] in "!&":
-                continue
-            out |= set(allhosts) if p in ("all", "*") else set(groups.get(p, [p]))
-        return sorted(out)
+    resolve = lambda pattern: resolve_hosts(pattern, groups, allhosts)
 
     roles = {}
     roles_dir = repo / cfg["roles"]
@@ -575,7 +589,8 @@ def num(v):
     return int(m.group(1)) if m else None
 
 
-REPO_KEYS = ("accepted_findings", "vcpu_ratio", "node_capacity", "required_roles", "host_table", "require_description", "bare_metal_group")
+REPO_KEYS = ("accepted_findings", "vcpu_ratio", "node_capacity", "required_roles", "host_table", "require_description", "bare_metal_group",
+             "schedules_file", "timezones", "display_timezone")
 FINDING_ID = re.compile(r"[a-z_]+:[^\s]{1,200}")
 
 
@@ -599,7 +614,9 @@ def repo_settings(cfg, repo):
           "node_capacity": lambda v: isinstance(v, dict) and all(isinstance(c, dict) for c in v.values()),
           "required_roles": lambda v: isinstance(v, list) and all(isinstance(r, str) for r in v),
           "host_table": lambda v: isinstance(v, str), "require_description": lambda v: isinstance(v, bool),
-          "bare_metal_group": lambda v: isinstance(v, str) or isinstance(v, list) and all(isinstance(g, str) for g in v)}
+          "bare_metal_group": lambda v: isinstance(v, str) or isinstance(v, list) and all(isinstance(g, str) for g in v),
+          "schedules_file": lambda v: isinstance(v, str), "display_timezone": lambda v: isinstance(v, str),
+          "timezones": lambda v: isinstance(v, dict) and all(isinstance(z, str) for z in v.values())}
     bad = [k for k in REPO_KEYS if k in raw and not ok[k](raw[k])]
     return {k: raw[k] for k in REPO_KEYS if k in raw and k not in bad}, rel, f"{rel}: wrong type for {', '.join(bad)}" if bad else ""
 
@@ -746,6 +763,542 @@ def renovate_prs(get, repo):
     return sorted(out, key=lambda x: x["number"] or 0)
 
 
+# ---------- schedules: what runs by itself and when (timers and cron jobs of the roles and playbooks, plus a file) ----------
+DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+SHORTHAND = {"minutely": "*:*:00", "hourly": "*:00", "daily": "00:00", "weekly": "Mon 00:00", "monthly": "*-*-01 00:00"}
+# Debian's /etc/crontab runs the /etc/cron.<period>/ folders at these times (with anacron installed, later in the morning).
+CRON_DIRS = {"hourly": "17 * * * *", "daily": "25 6 * * *", "weekly": "47 6 * * 7", "monthly": "52 6 1 * *"}
+CRON_SPECIAL = {"hourly": "0 * * * *", "daily": "0 0 * * *", "weekly": "0 0 * * 0", "monthly": "0 0 1 * *", "yearly": "0 0 1 1 *", "annually": "0 0 1 1 *"}
+# First match on the job's name, then on its description; a file's `category:` wins.
+CATEGORIES = (("updates", r"updat|upgrade|release|renovate|series|\bapt"),
+              ("backups", r"backup|snapshot|vzdump|dump|export|pull|repl|bookmark|verify"),
+              ("certificates", r"cert"),
+              ("reports", r"report|bilan|check|expir|remind|rappel|metric|health|fresh|cerberus|complian"),
+              ("maintenance", r"reboot|prune|purge|scrub|trim|clean|\bgc\b|rotat|tmpfiles|man-db|logrotate"))
+DEFAULT_RUN = 10  # minutes a run is taken to last when nothing says otherwise (`duration:` in the file)
+TIMER_LINE = re.compile(r"^\s*(OnCalendar|OnUnitActiveSec)\s*=\s*(.+?)\s*$")
+TIMER_NAME = re.compile(r"((?:\{\{.*?\}\}|[\w@.-])+)\.timer\b")
+DEST_NAME = re.compile(r"dest:\s*[\"']?\S*/((?:\{\{.*?\}\}|[^/\s\"'])+)[\"']?\s*$")
+CRON_DIR = re.compile(r"dest:\s*[\"']?/etc/cron\.(hourly|daily|weekly|monthly)/([\w.-]+)")
+JINJA = re.compile(r"\{\{\s*(.*?)\s*\}\}")
+
+
+def numbers(field, lo, hi):
+    """Sorted values of a cron or OnCalendar field ("*", "1,3", "1-5", "01..07", "*/15"); None when not understood."""
+    out = set()
+    for part in str(field).split(","):
+        rng, _, step = part.partition("/")
+        if step and (not step.isdigit() or int(step) == 0):
+            return None
+        if rng == "*":
+            a, b = lo, hi
+        else:
+            m = re.fullmatch(r"(\d+)(?:(?:-|\.\.)(\d+))?", rng)
+            if not m:
+                return None
+            a = int(m.group(1))
+            b = int(m.group(2)) if m.group(2) else hi if step else a
+        if not lo <= a <= b <= hi:
+            return None
+        out.update(range(a, b + 1, int(step) if step else 1))
+    return sorted(out)
+
+
+def parse_calendar(spec):
+    """A systemd OnCalendar value (the forms timers use) or a time span (OnUnitActiveSec): {"every": minutes} or
+    {"days": [0=Mon..6] or None, "dom": [day of month] or None, "months": None, "times": [[h, m]], "tz": zone or None};
+    None when not understood. ponytail: no years, seconds dropped."""
+    s = " ".join(str(spec).split())
+    m = re.fullmatch(r"(\d+)\s*(s|sec|m|min|h|hr|hour|d|day)s?", s)
+    if m:
+        return {"every": int(m.group(1)) * {"s": 1 / 60, "sec": 1 / 60, "m": 1, "min": 1, "h": 60, "hr": 60, "hour": 60, "d": 1440, "day": 1440}[m.group(2)]}
+    parts = s.split()
+    tz = None
+    if parts and (parts[-1] in ("UTC", "GMT") or "/" in parts[-1] and not re.search(r"[\d*]", parts[-1])):
+        tz = parts.pop()
+    if len(parts) == 1 and parts[0].lower() in SHORTHAND:
+        parts = SHORTHAND[parts[0].lower()].split()
+    days = None
+    if parts and re.fullmatch(r"[A-Za-z][A-Za-z.,]*", parts[0]):
+        days = set()
+        for chunk in parts.pop(0).lower().split(","):
+            a, _, b = chunk.partition("..")
+            if a[:3] not in DAYS or (b or a)[:3] not in DAYS:
+                return None
+            ia, ib = DAYS.index(a[:3]), DAYS.index((b or a)[:3])
+            days |= set(range(ia, ib + 1)) if ia <= ib else set(range(ia, 7)) | set(range(0, ib + 1))
+    dom = months = None
+    if parts and "-" in parts[0] and ":" not in parts[0]:
+        date = parts.pop(0).split("-")
+        # ponytail: a year is not kept (a one-off date counts every year)
+        mo, d = (date[-2] if len(date) >= 2 else "*"), date[-1]
+        dom = None if d == "*" else numbers(d, 1, 31)
+        months = None if mo == "*" else numbers(mo, 1, 12)
+        if d != "*" and not dom or mo != "*" and not months:
+            return None
+    if len(parts) != 1 or len(parts[0].split(":")) not in (2, 3):
+        return None
+    h, mi = parts[0].split(":")[:2]
+    if h == "*":
+        if mi == "*":
+            return {"every": 1}
+        m = re.fullmatch(r"\d+/([1-9]\d*)", mi)
+        # ponytail: "*:MM" counts as every hour, the minute is dropped
+        return {"every": int(m.group(1))} if m else {"every": 60} if mi.isdigit() else None
+    hours, mins = numbers(h, 0, 23), numbers(mi, 0, 59)
+    if not hours or not mins:
+        return None
+    return {"days": sorted(days) if days else None, "dom": dom, "months": months, "times": [[a, b] for a in hours for b in mins], "tz": tz}
+
+
+def parse_cron(spec):
+    """A five-field cron line (or @daily…) the same way as parse_calendar; None when not understood (@reboot)."""
+    s = str(spec).strip()
+    s = CRON_SPECIAL.get(s.lstrip("@"), s)
+    f = s.split()
+    if len(f) != 5:
+        return None
+    mi, h, day, month, wd = f
+    if h == "*":
+        m = re.fullmatch(r"(?:\*|\d+-\d+)/([1-9]\d*)", mi)
+        mins = numbers(mi, 0, 59)
+        return {"every": int(m.group(1))} if m else {"every": 60 / len(mins)} if mins else None
+    hours, mins = numbers(h, 0, 23), numbers(mi, 0, 59)
+    dom = None if day == "*" else numbers(day, 1, 31)
+    months = None if month == "*" else numbers(month, 1, 12)
+    days = None if wd == "*" else numbers(wd, 0, 7)
+    if not hours or not mins or any(f != "*" and not v for f, v in ((day, dom), (month, months), (wd, days))):
+        return None
+    if dom and days:  # cron runs when the day of month OR the weekday matches: not one calendar here, say so
+        return None
+    return {"days": sorted({(d + 6) % 7 for d in days}) if days else None, "dom": dom, "months": months,
+            "times": [[a, b] for a in hours for b in mins], "tz": None}
+
+
+def render_vars(s, scope, depth=4):
+    """`{{ var }}`, `{{ item.0 }}`, `{{ item.name | lower }}` filled from scope; None when one stays unresolved.
+    ponytail: a path and the filters lower, upper, string, trim, default(literal); no other Jinja."""
+    def one(m):
+        expr, *filters = [p.strip() for p in m.group(1).split("|")]
+        v = scope
+        try:
+            for k in expr.split("."):
+                v = v[int(k)] if isinstance(v, list) and k.isdigit() else v[k]
+        except (KeyError, IndexError, TypeError):
+            d = next((re.fullmatch(r"default\(\s*['\"]?(.*?)['\"]?\s*\)", f) for f in filters if f.startswith("default")), None)
+            if not d:
+                raise KeyError(expr)
+            v = d.group(1)
+        for f in filters:
+            v = str(v).lower() if f == "lower" else str(v).upper() if f == "upper" else str(v).strip() if f in ("string", "trim") else v
+            if not f.startswith("default") and f not in ("lower", "upper", "string", "trim"):
+                raise KeyError(f)
+        if isinstance(v, (dict, list)):
+            raise KeyError(expr)
+        return str(v)
+    s = str(s)
+    for _ in range(depth):
+        if "{{" not in s:
+            return s
+        try:
+            s = JINJA.sub(one, s)
+        except KeyError:
+            return None
+    return None if "{{" in s else s
+
+
+def yaml_vars(*paths):
+    """Variables of these YAML files, later ones winning; unreadable or missing files skipped."""
+    out = {}
+    for p in paths:
+        try:
+            v = yaml.safe_load(p.read_text(encoding="utf-8")) if p.is_file() else None
+        except (OSError, yaml.YAMLError):
+            v = None
+        out.update(v if isinstance(v, dict) else {})
+    return out
+
+
+def task_list(node):
+    """Every task dict of a task list, blocks opened."""
+    for t in node if isinstance(node, list) else []:
+        if isinstance(t, dict):
+            yield t
+            for k in ("block", "rescue", "always"):
+                yield from task_list(t.get(k))
+
+
+def role_calls(tasks):
+    """(role, tasks_from or "") of each include_role / import_role in a task list, blocks opened."""
+    out = []
+    for t in task_list(tasks):
+        for k in ("include_role", "import_role", "ansible.builtin.include_role", "ansible.builtin.import_role"):
+            a = t.get(k)
+            if isinstance(a, dict) and isinstance(a.get("name"), str):
+                out.append((a["name"], str(a.get("tasks_from") or "").removesuffix(".yml")))
+    return out
+
+
+def when_holds(expr, scope):
+    """A simple `when:` (var, not var, with | bool, | default(x), | length > 0) against these variables; None when not
+    understood (the host is kept)."""
+    m = re.fullmatch(r"(not\s+)?(\w+)((?:\s*\|\s*(?:bool|default\([^)]*\)))*)(\s*\|\s*length\s*>\s*0)?", str(expr).strip())
+    if not m:
+        return None
+    v = scope.get(m.group(2))
+    if v is None:
+        d = re.search(r"default\(\s*['\"]?(.*?)['\"]?\s*\)", m.group(3) or "")
+        if not d:
+            return None
+        v = "" if d.group(1) in ("[]", "{}") else d.group(1)
+    if m.group(4):
+        b = len(v) > 0 if isinstance(v, (list, dict, str)) else bool(v)
+    else:
+        b = v if isinstance(v, bool) else str(v).strip().lower() in ("true", "yes", "1", "on")
+    return b != bool(m.group(1))
+
+
+def timers_in(text, scope):
+    """(name, spec, description, line) of each OnCalendar / OnUnitActiveSec in a file; a task's `loop:` gives one each
+    (items whose value does not resolve, such as the service half of a unit loop, are left out)."""
+    lines = text.splitlines()
+    out = []
+    for i, l in enumerate(lines):
+        m = TIMER_LINE.match(l)
+        if not m or l.lstrip().startswith("#"):
+            continue
+        name, desc = None, ""
+        for j in range(i - 1, max(-1, i - 40), -1):
+            if TIMER_LINE.match(lines[j]):
+                break
+            d = re.search(r"Description=(.+)", lines[j])
+            if d and not desc:
+                desc = d.group(1).strip()
+            n = TIMER_NAME.search(lines[j]) or DEST_NAME.search(lines[j])
+            if n:
+                name = re.sub(r"\.\{\{[^}]*\}\}$", "", n.group(1))  # unit.{{ item.key }}: the suffix comes from the loop
+                break
+        loop, when = None, ""
+        for j in range(i + 1, min(len(lines), i + 80)):  # the task's own `when:` (role tasks at column 0, play tasks at 4)
+            if re.match(r"^(?:    )?- name:", lines[j]):
+                break
+            w = re.match(r"^(?:  |      )when:\s*(.+?)\s*$", lines[j])
+            if w:
+                when = w.group(1)
+                break
+        if "item" in m.group(2) + (name or ""):
+            for j in range(i + 1, min(len(lines), i + 60)):
+                lm = re.match(r"^(\s*)loop:\s*(.*)$", lines[j])
+                if lm:
+                    body = lm.group(2)
+                    if not body:  # block list: the lines indented under loop:
+                        block = []
+                        for x in lines[j + 1:]:
+                            if x.strip() and len(x) - len(x.lstrip()) <= len(lm.group(1)):
+                                break
+                            block.append(x)
+                        body = "\n".join(block)
+                    try:
+                        loop = yaml.safe_load(body)
+                    except yaml.YAMLError:
+                        loop = None
+                    v = re.fullmatch(r"\{\{\s*(\w+)\s*\}\}", loop) if isinstance(loop, str) else None
+                    loop = scope.get(v.group(1)) if v else loop
+                    break
+                if re.match(r"^\s*- name:", lines[j]) and j > i + 1:
+                    break
+        for sc in ([{**scope, "item": it} for it in loop] if isinstance(loop, list) else [scope]):
+            spec = render_vars(m.group(2), sc)
+            if spec is None and isinstance(loop, list):
+                continue
+            n = render_vars(name, sc) if name else None
+            if n and n.endswith(".service"):
+                continue
+            out.append((re.sub(r"\.timer$", "", n or name or "?"), spec or m.group(2), render_vars(desc, sc) or desc, i + 1, m.group(1), when))
+    return out
+
+
+def crons_in(text, scope):
+    """(name, cron spec, description, line) of each ansible cron task in a task file or playbook, and of each file
+    copied into /etc/cron.<period>/; state absent left out."""
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return []
+    tasks = []
+    for p in doc if isinstance(doc, list) else []:
+        if isinstance(p, dict) and "hosts" in p:
+            tasks += [*task_list(p.get("pre_tasks")), *task_list(p.get("tasks")), *task_list(p.get("post_tasks"))]
+        elif isinstance(p, dict):
+            tasks += list(task_list([p]))
+    lines, out = text.splitlines(), []
+    for t in tasks:
+        a = t.get("ansible.builtin.cron", t.get("cron"))
+        if not isinstance(a, dict) or render_vars(a.get("state", "present"), scope) == "absent":
+            continue
+        spec = a.get("special_time") or " ".join(str(a.get(k, "*")) for k in ("minute", "hour", "day", "month", "weekday"))
+        name = str(a.get("name") or t.get("name") or "cron")
+        at = next((i + 1 for i, l in enumerate(lines) if name in l), 1)
+        out.append((name, render_vars(spec, scope) or spec, render_vars(t.get("name", ""), scope) or "", at))
+    for i, l in enumerate(lines):
+        m = CRON_DIR.search(l)
+        if m:
+            out.append((m.group(2), CRON_DIRS[m.group(1)], f"/etc/cron.{m.group(1)}/{m.group(2)}", i + 1))
+    return out
+
+
+def category(name, desc, given=None):
+    if given in [c for c, _ in CATEGORIES] + ["other"]:  # a known word only: it becomes a CSS class in the page
+        return given
+    for text in (name, desc):
+        for c, pat in CATEGORIES:
+            if re.search(pat, str(text), re.I):
+                return c
+    return "other"
+
+
+def zone(name):
+    """A tz database zone, UTC when unknown (or when the system has no tz database)."""
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except Exception:  # ImportError on Python < 3.9, ZoneInfoNotFoundError, ValueError
+        import datetime as dt
+        return dt.timezone.utc
+
+
+def host_zone(cfg, host, groups):
+    """The zone a host's clock runs in: `timezones` by host, then by group (in the setting's order), then default."""
+    tzs = cfg.get("timezones") or {}
+    if host in tzs:
+        return tzs[host]
+    for g, z in tzs.items():
+        if g != "default" and host in groups.get(g, ()):
+            return z
+    return tzs.get("default", "UTC")
+
+
+def occurrences(p, tz, display, start, days=7):
+    """Starts of a calendar schedule over [start, start + days), as "YYYY-MM-DDTHH:MM" in the display zone."""
+    import datetime as dt
+    src, end, out = zone(tz), start + dt.timedelta(days=days), []
+    d0 = start.astimezone(src).date() - dt.timedelta(days=1)
+    for i in range(days + 2):
+        d = d0 + dt.timedelta(days=i)
+        if p["days"] is not None and d.weekday() not in p["days"] or p["dom"] is not None and d.day not in p["dom"] \
+                or p.get("months") and d.month not in p["months"]:
+            continue
+        for h, mi in p["times"]:
+            at = dt.datetime(d.year, d.month, d.day, h, mi, tzinfo=src)
+            if start <= at < end:
+                out.append(at.astimezone(display).strftime("%Y-%m-%dT%H:%M"))
+    return sorted(out)
+
+
+def overlaps(records):
+    """Runs that start while another one runs on the same host or the same target, over the week shown: one entry per
+    pair, with the first time and how many times. Only a job with a known `duration` counts as running: two short jobs
+    started the same minute are no news. System layer left out."""
+    import datetime as dt
+    ev = []
+    for r in records:
+        if r["layer"] == "system":
+            continue
+        on = {key(r["host"])} | ({key(r["target"])} if r["target"] else set())
+        for at in r["occurrences"]:
+            t0 = dt.datetime.fromisoformat(at)
+            ev.append((t0, t0 + dt.timedelta(minutes=r["duration"] or DEFAULT_RUN), on, r))
+    ev.sort(key=lambda e: e[0])
+    out = {}
+    for i, (a0, a1, ka, ra) in enumerate(ev):
+        for b0, _, kb, rb in ev[i + 1:]:
+            if b0 >= a1:
+                break
+            common = ka & kb
+            if common and ra["name"] != rb["name"] and (ra["duration"] or b0 == a0 and rb["duration"]):
+                o = out.setdefault(tuple(sorted((ra["id"], rb["id"]))), {"a": ra["id"], "b": rb["id"], "on": sorted(common), "first": a0.strftime("%Y-%m-%dT%H:%M"), "times": 0})
+                o["times"] += 1
+    return sorted(out.values(), key=lambda o: o["first"])
+
+
+def read_schedules(cfg, repo, groups, ips, playbooks, now=None):
+    """Every schedule found, one record per (schedule, host), with its starts over the next 7 days in display_timezone;
+    plus the overlaps and the external file's state. Never fails on a file it cannot read: that schedule is skipped."""
+    import datetime as dt
+    display = zone(cfg.get("display_timezone") or "UTC")
+    start = (now or dt.datetime.now(display)).astimezone(display).replace(hour=0, minute=0, second=0, microsecond=0)
+    allhosts = sorted(ips)
+    inv_dir = (repo / cfg["inventory"]).parent
+    gvars = yaml_vars(*sorted(p for p in (inv_dir / "group_vars/all").glob("*.yml") if ".sops." not in p.name), inv_dir / "group_vars/all.yml")
+    host_groups = {h: [g for g, hs in groups.items() if h in hs] for h in allhosts}
+    hvars = {h: yaml_vars(*[inv_dir / f"group_vars/{g}.yml" for g in host_groups[h]], inv_dir / f"host_vars/{h}.yml") for h in allhosts}
+    roles_dir = repo / cfg["roles"]
+    role_dirs = sorted(p for p in roles_dir.iterdir() if p.is_dir()) if roles_dir.exists() else []
+    # Who runs which part of a role: (host, "") for the whole role, (host, "x") for include_role tasks_from: x only.
+    calls = {}
+    for d in role_dirs:
+        try:
+            meta = yaml.safe_load((d / "meta/main.yml").read_text(encoding="utf-8")) if (d / "meta/main.yml").is_file() else {}
+        except yaml.YAMLError:
+            meta = {}
+        deps = [(r if isinstance(r, str) else r.get("role") or r.get("name"), "") for r in (meta or {}).get("dependencies") or []]
+        for tf in sorted((d / "tasks").glob("*.yml")):
+            try:
+                deps += role_calls(yaml.safe_load(tf.read_text(encoding="utf-8")))
+            except yaml.YAMLError:
+                pass
+        calls[d.name] = deps
+    runs = {}
+    for f in sorted((repo / cfg["playbooks"]).glob("*.yml")):
+        try:
+            plays = yaml.safe_load(f.read_text(encoding="utf-8"))
+        except yaml.YAMLError:
+            continue
+        for p in plays if isinstance(plays, list) else []:
+            if not isinstance(p, dict) or "hosts" not in p:
+                continue
+            todo = [(r if isinstance(r, str) else r.get("role") or r.get("name"), "") for r in p.get("roles") or []]
+            todo += role_calls((p.get("pre_tasks") or []) + (p.get("tasks") or []) + (p.get("post_tasks") or []))
+            seen = set()
+            while todo:
+                r, tf = todo.pop()
+                if not isinstance(r, str) or (r, tf) in seen:
+                    continue
+                seen.add((r, tf))
+                runs.setdefault(r, {}).setdefault(tf, set()).update(resolve_hosts(p["hosts"], groups, allhosts))
+                if not tf:  # ponytail: a whole role is taken to run all its includes, tasks_from parts only themselves
+                    todo += calls.get(r, [])
+    found = []  # (name, spec, how, desc, file, line, hosts, when)
+    for d in role_dirs:
+        role_vars = yaml_vars(d / "vars/main.yml")  # above host_vars in Ansible, below them here only for when:
+        scope = {**yaml_vars(d / "defaults/main.yml"), **gvars, **role_vars, "_role_vars": role_vars}
+        mine = runs.get(d.name, {})
+        for f in sorted([*(d / "tasks").glob("*.yml"), *(d / "templates").glob("*.timer*")]):
+            text = f.read_text(encoding="utf-8", errors="replace")
+            rel = f.relative_to(repo).as_posix()
+            hosts = sorted(mine.get("", set()) | (mine.get(f.stem, set()) if f.parent.name == "tasks" and f.stem != "main" else set()))
+            for name, spec, desc, line, how, when in timers_in(text, scope):
+                found.append((f.name.split(".timer")[0] if name == "?" else name, spec, how, desc, rel, line, hosts, when, scope))
+            if f.suffix == ".yml":
+                found += [(n, s, "cron", de, rel, li, hosts, "", scope) for n, s, de, li in crons_in(text, scope)]
+    for f in sorted((repo / cfg["playbooks"]).glob("*.yml")):
+        text = f.read_text(encoding="utf-8", errors="replace")
+        try:
+            plays = yaml.safe_load(text)
+        except yaml.YAMLError:
+            continue
+        spans = play_spans(text.splitlines(), plays)
+        play_hosts = lambda line: next((resolve_hosts(p.get("hosts"), groups, allhosts) for p, s, e in spans if s < line <= e and isinstance(p, dict)), [])
+        rel = f.relative_to(repo).as_posix()
+        for name, spec, desc, line, how, when in timers_in(text, gvars):
+            found.append((name, spec, how, desc, rel, line, play_hosts(line), when, gvars))
+        found += [(n, s, "cron", de, rel, li, play_hosts(li), "", gvars) for n, s, de, li in crons_in(text, gvars)]
+    # the file: schedules set outside the roles (a hypervisor job, a CI cron, the distribution's own timers)
+    rel = repo_rel(cfg.get("schedules_file"))
+    ext, notes, error = [], {}, ""
+    if rel and (repo / rel).is_file():
+        try:
+            raw = yaml.safe_load((repo / rel).read_text(encoding="utf-8")) or {}
+            ext, notes = raw.get("schedules") or [], raw.get("annotations") or {}
+            if not isinstance(ext, list) or not isinstance(notes, dict):
+                raise ValueError("schedules must be a list and annotations a mapping")
+        except (yaml.YAMLError, ValueError, AttributeError) as e:
+            ext, notes, error = [], {}, str(e)[:300]
+    for i, e in enumerate(ext):
+        if not isinstance(e, dict) or not e.get("name") or not (e.get("calendar") or e.get("cron")):
+            continue
+        hs = e.get("hosts") or ["all"]
+        hosts = sorted({h for x in (hs if isinstance(hs, list) else [hs]) for h in (resolve_hosts(x, groups, allhosts) or [x])})
+        found.append((str(e["name"]), str(e.get("calendar") or e.get("cron")), "file-cron" if e.get("cron") else "file", str(e.get("description") or ""), rel, 0, hosts, "", {}, e))
+    records = []
+    for name, spec, how, desc, file, line, hosts, when, scope, *x in found:
+        note = notes.get(name)
+        e = {**(note if isinstance(note, dict) else {}), **(x[0] if x else {})}
+        dur = e.get("duration")
+        e["duration"] = dur if isinstance(dur, int) and not isinstance(dur, bool) and 0 <= dur <= 10080 else 0  # minutes, a week at most
+        p = parse_cron(spec) if how in ("cron", "file-cron") else parse_calendar(spec)
+        # a simple `when:` on the task, read per host (host_vars, group_vars): a timer only on Docker build hosts stays there
+        hosts = [h for h in hosts if not when or when_holds(when, {**scope, **hvars.get(h, {}), **scope.get("_role_vars", {})}) is not False]
+        for h in hosts or ([] if when else ["?"]):
+            tz = (p or {}).get("tz") or e.get("timezone") or host_zone(cfg, h, groups)
+            occ = occurrences(p, tz, display, start) if p and "times" in p else []
+            records.append({
+                "id": f"{name}@{h}", "name": name, "host": h, "description": desc, "file": file, "line": line,
+                "source": "file" if how.startswith("file") else "repo", "spec": spec, "timer": how in ("OnCalendar", "OnUnitActiveSec") or bool(e.get("timer")),
+                "kind": "unknown" if not p else "every" if "every" in p else "calendar", "every": (p or {}).get("every"),
+                "days": (p or {}).get("days"), "dom": (p or {}).get("dom"), "tz": tz, "category": category(name, desc, e.get("category")),
+                "layer": "system" if e.get("layer") == "system" else "main", "target": e.get("target") or "", "duration": e.get("duration") or 0,
+                "note": str(e.get("note") or ""), "when": when, "vzdump": e.get("vzdump") or "", "occurrences": occ, "live": None})
+    records.sort(key=lambda r: (r["host"], r["occurrences"][:1], r["name"]))
+    return {"timezone": cfg.get("display_timezone") or "UTC", "start": start.strftime("%Y-%m-%d"), "file": rel or None, "error": error,
+            "records": records, "overlaps": overlaps(records), "live": None}
+
+
+def read_live(path, now=None):
+    """The collector's file (`live_schedules_file`): {collected, hosts: {host: list-timers JSON or {error}}, backup}; None if unset or unreadable."""
+    try:
+        raw = json.loads(pathlib.Path(path).read_text(encoding="utf-8")) if path else None
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) and isinstance(raw.get("hosts"), dict) else None
+
+
+LIVE_MAX_AGE = 3 * 3600
+
+
+def apply_live(sched, live, display_tz, now=None):
+    """Next and last real runs on the records of the hosts read, and the findings: a timer running that nothing
+    describes, one described that is not there, a hypervisor backup job missing, unknown or on another schedule."""
+    import datetime as dt
+    disp = zone(display_tz)
+    when = lambda us: dt.datetime.fromtimestamp(us / 1e6, disp).strftime("%Y-%m-%dT%H:%M") if isinstance(us, (int, float)) and us > 0 else ""
+    out, recs = [], sched["records"]
+    reached = {key(h): v for h, v in live["hosts"].items() if isinstance(v, list)}
+    sched["live"] = {"collected": live.get("collected"), "reached": sorted(reached), "unreached": sorted(key(h) for h, v in live["hosts"].items() if not isinstance(v, list))}
+    for h, timers in reached.items():
+        units = {str(t.get("unit", "")).removesuffix(".timer"): t for t in timers if isinstance(t, dict)}
+        mine = [r for r in recs if key(r["host"]) == h and r["timer"]]
+        for r in mine:
+            t = units.get(r["name"])
+            if t:
+                r["live"] = {"next": when(t.get("next")), "last": when(t.get("last"))}
+            elif r["source"] == "repo" and r["kind"] != "unknown":
+                r["live"] = {"missing": True}
+                out.append({"id": f"schedule_missing:{h}:{r['name']}", "kind": "schedule_missing", "severity": "info", "machine": h, "file": r["file"], "line": r["line"],
+                            "msg": "{unit} is described here for {host}, but {host} has no such timer", "vars": {"unit": r["name"] + ".timer", "host": h.upper()}})
+        known = {r["name"] for r in mine}
+        orphans = {r["name"]: r for r in recs if r["host"] == "?"}  # described in a role no playbook runs
+        for u in sorted(set(units) - known):
+            if u in orphans:
+                out.append({"id": f"schedule_no_playbook:{h}:{u}", "kind": "schedule_no_playbook", "severity": "info", "machine": h,
+                            "file": orphans[u]["file"], "line": orphans[u]["line"],
+                            "msg": "{unit} runs on {host} and is described here, but no playbook gives it to {host}", "vars": {"unit": u + ".timer", "host": h.upper()}})
+                continue
+            out.append({"id": f"schedule_unknown:{h}:{u}", "kind": "schedule_unknown", "severity": "info", "machine": h, "file": sched["file"] or "", "line": 0,
+                        "msg": "{unit} runs on {host}, but nothing in the repository describes it", "vars": {"unit": u + ".timer", "host": h.upper()}})
+    jobs = live.get("backup")
+    if isinstance(jobs, list):
+        by_id = {j.get("id"): j for j in jobs if isinstance(j, dict)}
+        for r in recs:
+            j = by_id.get(r["vzdump"]) if r["vzdump"] else None
+            if r["vzdump"] and not j:
+                out.append({"id": f"schedule_missing:cluster:{r['vzdump']}", "kind": "schedule_missing", "severity": "warn", "machine": "", "file": r["file"], "line": r["line"],
+                            "msg": "The backup job {unit} is described here but the hypervisor has none", "vars": {"unit": r["vzdump"], "host": ""}})
+            elif j:
+                r["live"] = {"next": when((j.get("next-run") or 0) * 1e6), "last": "", "enabled": bool(j.get("enabled", 1))}
+                if str(j.get("schedule", "")).split() != r["spec"].split():
+                    out.append({"id": f"schedule_differs:cluster:{r['vzdump']}", "kind": "schedule_differs", "severity": "warn", "machine": "", "file": r["file"], "line": r["line"],
+                                "msg": "The backup job {unit} runs at {live}, the file says {spec}", "vars": {"unit": r["vzdump"], "live": j.get("schedule", ""), "spec": r["spec"]}})
+        for jid in sorted(set(by_id) - {r["vzdump"] for r in recs}):
+            out.append({"id": f"schedule_unknown:cluster:{jid}", "kind": "schedule_unknown", "severity": "warn", "machine": "", "file": sched["file"] or "", "line": 0,
+                        "msg": "The backup job {unit} runs on the hypervisor, but nothing in the repository describes it", "vars": {"unit": jid, "host": ""}})
+    age = (now or time.time()) - (live.get("collected") or 0)
+    if age > LIVE_MAX_AGE:
+        out.insert(0, {"id": "live_schedules:stale", "kind": "live_schedules", "severity": "warn", "machine": "", "file": "", "line": 0, "vars": {"hours": int(age // 3600)},
+                       "msg": "The real timers were last read {hours} h ago: next and last runs shown may be out of date"})
+    return out
+
+
 def ratio(v):
     """vcpu_ratio as a number between 1 and 64 (a bad value counts as 1)."""
     try:
@@ -815,7 +1368,7 @@ def merge(data):
 
 
 # What --json prints and the page's "Download JSON" gives: what the page shows, never a file's contents beyond it.
-EXPORT = ("title", "rev", "machines", "capacity", "firewalls", "roles", "playbooks", "groups", "findings", "flows", "updates")
+EXPORT = ("title", "rev", "machines", "capacity", "firewalls", "roles", "playbooks", "groups", "findings", "flows", "updates", "schedule")
 
 
 def collect(cfg, repo):
@@ -838,6 +1391,20 @@ def collect(cfg, repo):
     ht = repo_rel(cfg.get("host_table"))
     listed = table_hosts((repo / ht).read_text(encoding="utf-8")) if ht and (repo / ht).is_file() else None
     findings = drift(cfg, machines, firewalls, groups, ips, playbooks, inv_text, fl, cap, descs, listed)
+    try:
+        sched = read_schedules(cfg, repo, groups, ips, playbooks)
+    except Exception as e:  # a value the reader did not expect must not take the whole page down
+        sched = {"timezone": cfg.get("display_timezone") or "UTC", "start": "", "file": repo_rel(cfg.get("schedules_file")) or "", "error": f"{type(e).__name__}: {e}"[:300],
+                 "records": [], "overlaps": [], "live": None}
+    live = read_live(cfg.get("live_schedules_file"))
+    if live:
+        accepted = cfg.get("accepted_findings") or {}
+        for f in apply_live(sched, live, sched["timezone"]):
+            findings.append({**f, **({"accepted": accepted[f["id"]]} if f["id"] in accepted else {})})
+        findings.sort(key=lambda f: (f["severity"] != "warn", f["kind"], "accepted" in f, f["file"], f["line"]))
+    if sched["error"]:
+        findings.insert(0, {"id": "schedules_file:" + sched["file"], "kind": "schedules_file", "severity": "warn", "machine": "", "file": sched["file"],
+                            "line": 1, "msg": "The schedules file cannot be used: {error}", "vars": {"error": sched["error"]}})
     inv_parent = (repo / cfg["inventory"]).parent.parent
     try:
         pb_prefix = (repo / cfg["playbooks"]).relative_to(inv_parent).as_posix() + "/"
@@ -852,7 +1419,7 @@ def collect(cfg, repo):
         "tofu": machines, "firewalls": firewalls, "groups": groups, "direct": direct, "ips": ips, "descriptions": descs,
         "playbooks": playbooks, "roles": roles, "findings": findings, "flows": fl, "capacity": cap, "server": None,
         "repo_settings": {"file": rs_file, "keys": sorted(over), "error": rs_error} if rs_file else None,
-        "updates": renovate_policy(cfg, repo),
+        "updates": renovate_policy(cfg, repo), "schedule": sched,
     }
     stale = guest_nodes_stale(cfg.get("guest_nodes_file"))
     if stale is not None:  # what refreshes the file has stopped: say it rather than show old places as current
@@ -869,7 +1436,7 @@ def collect(cfg, repo):
 def collect_empty(cfg):
     return {"title": cfg["title"], "subtitle": cfg["subtitle"], "lang": cfg["lang"], "rev": "", "workflow": {}, "note": None,
             "playbook_prefix": "", "generic_playbooks": [], "links": {}, "paths": {"inventory": "", "playbooks": "", "roles": ""},
-            "nodes": [], "bare": [], "bare_groups": [], "tofu": [], "firewalls": {}, "groups": {}, "direct": {}, "ips": {}, "descriptions": {}, "playbooks": {}, "roles": {}, "findings": [], "flows": [], "capacity": {}, "machines": [], "server": None, "repo_settings": None, "updates": None}
+            "nodes": [], "bare": [], "bare_groups": [], "tofu": [], "firewalls": {}, "groups": {}, "direct": {}, "ips": {}, "descriptions": {}, "playbooks": {}, "roles": {}, "findings": [], "flows": [], "capacity": {}, "machines": [], "server": None, "repo_settings": None, "updates": None, "schedule": None}
 
 
 def favicon():
@@ -931,8 +1498,9 @@ def load_config(path):
     for k in ("git", "firewall_lists"):
         cfg[k] = {**DEFAULTS[k], **(raw.get(k) or {})}
     cfg["base"] = path.parent if path else pathlib.Path.cwd()
-    if cfg["guest_nodes_file"]:
-        cfg["guest_nodes_file"] = str(cfg["base"] / cfg["guest_nodes_file"])
+    for k in ("guest_nodes_file", "live_schedules_file"):
+        if cfg[k]:
+            cfg[k] = str(cfg["base"] / cfg[k])
     return cfg
 
 
@@ -1730,11 +2298,13 @@ class App:
 
     def model(self, s, repo, rev):
         """(stamp, collected model) at this commit and these settings; stamp None on error (caller holds the lock)."""
-        gn = self.cfg.get("guest_nodes_file")
-        stamp = (rev, self.settings_file.stat().st_mtime, os.path.getmtime(gn) if gn and os.path.exists(gn) else 0, guest_nodes_stale(gn))
+        gn, ls = self.cfg.get("guest_nodes_file"), self.cfg.get("live_schedules_file")
+        mt = lambda p: os.path.getmtime(p) if p and os.path.exists(p) else 0
+        # the hour is in the stamp: the Calendar shows the 7 days from today and the live file's age
+        stamp = (rev, self.settings_file.stat().st_mtime, mt(gn), guest_nodes_stale(gn), mt(ls), time.strftime("%Y-%m-%d %H"))
         if self.cache[0] != stamp or not rev:
             try:
-                self.cache = (stamp, collect({**s, "guest_nodes_file": gn}, repo))
+                self.cache = (stamp, collect({**s, "guest_nodes_file": gn, "live_schedules_file": ls}, repo))
             except (OSError, yaml.YAMLError) as e:  # no clone yet, wrong paths: the Settings page stays reachable
                 self.cache = (None, {**collect_empty(s), "error": str(e)})
         return self.cache
@@ -1905,12 +2475,18 @@ class App:
                 if not isinstance(v, dict) or not all(isinstance(c, dict) and all(f in FIELDS and ok(x) for f, x in c.items()) for c in v.values()):
                     raise Refused("Invalid {what}: {value}", what=k, value=json.dumps(v)[:60])
                 v = {name_ok(n, "node"): c for n, c in v.items() if c}
+            elif k == "timezones":
+                if not isinstance(v, dict) or len(v) > 200 or not all(isinstance(a, str) and isinstance(z, str) and re.fullmatch(r"[A-Za-z0-9_+./-]{1,64}", z) for a, z in v.items()):
+                    raise Refused("Invalid {what}: {value}", what=k, value=json.dumps(v)[:60])
+                v = {name_ok(a, "group") if a != "default" else a: z for a, z in v.items()}
             elif k in ("git", "firewall_lists", "workflow", "links", "note"):
                 if v is not None and not isinstance(v, dict):
                     raise Refused("Invalid {what}: {value}", what=k, value=type(v).__name__)
                 v = {a: (b if isinstance(b, bool) else str(b)[:500]) for a, b in (v or {}).items()} if v is not None else None
             else:
                 v = str(v or "")[:500]
+            if k == "schedules_file" and v and (v.startswith(("/", "\\")) or ".." in pathlib.PurePosixPath(v).parts or not v.endswith((".yml", ".yaml"))):
+                raise Refused("Invalid {what}: {value}", what=k, value=v)
             if k in ("repo_settings", "renovate_file") and v and (v.startswith(("/", "\\")) or ".." in pathlib.PurePosixPath(v).parts or not v.endswith(".json")):
                 raise Refused("Invalid {what}: {value}", what=k, value=v)
             if k in ("tofu_dir", "inventory", "playbooks", "roles") and (not v or v.startswith(("/", "\\")) or ".." in pathlib.PurePosixPath(v).parts):
@@ -1969,8 +2545,8 @@ def serve(cfg):
                 return self.send(200, favicon(), "image/png")
             if self.path == "/api/summary" and app.token and hmac.compare_digest(self.headers.get("Authorization", ""), f"Bearer {app.token}"):
                 return self.send(200, app.summary())
-            if self.path == "/api/export" and app.export_token and hmac.compare_digest(self.headers.get("Authorization", ""), f"Bearer {app.export_token}"):
-                return self.send(200, app.export())
+            if self.path in ("/api/export", "/api/schedule") and app.export_token and hmac.compare_digest(self.headers.get("Authorization", ""), f"Bearer {app.export_token}"):
+                return self.send(200, app.export() if self.path == "/api/export" else app.export()["schedule"])
             user = app.user(self)
             if not user:
                 return self.send(403, "access denied\n", "text/plain")
@@ -1981,6 +2557,8 @@ def serve(cfg):
                     return self.send(409, {"error": e.msg, "vars": e.v})
                 except subprocess.TimeoutExpired:
                     return self.send(504, {"error": "Git did not answer in time"})
+            if self.path == "/api/schedule":
+                return self.send(200, app.export()["schedule"])
             if self.path == "/api/updates":
                 return self.send(200, app.updates())
             if self.path.split("?")[0] != "/":

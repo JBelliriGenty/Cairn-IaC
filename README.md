@@ -20,7 +20,8 @@ names, IPs, ids, roles, groups and nodes. A Flows view shows
 who may talk to whom (see Flows). A Drift view lists
 where the repository disagrees with itself (see Drift), also available from
 the command line for CI. The whole model can be exported as JSON (see
-JSON export).
+JSON export). A Calendar view shows what runs by itself and when (see
+Calendar).
 
 It reads files only: it never runs `tofu` or `ansible`, needs no state file
 and no credentials. It never reads a Tofu state (`*.tfstate`,
@@ -35,7 +36,8 @@ script, font or request), to open locally or serve from anywhere.
 
 ## Use
 
-Python 3.8+ and PyYAML (Debian: `apt install python3-yaml`):
+Python 3.9+ and PyYAML (Debian: `apt install python3-yaml`), and the tz database for
+the Calendar view (Debian and most systems have it; Alpine: `apk add tzdata`):
 
 ```sh
 python3 cairn-iac.py -c cairn-iac.json -o iac.html
@@ -219,6 +221,35 @@ Renovate pull requests: their updates (from the table Renovate writes at the
 top), the CI state of their head commit and whether Renovate set them to
 merge by themselves (as written at its last run).
 
+## Calendar
+
+The **Calendar** view shows what runs by itself and when: the systemd
+timers (`OnCalendar=`, `OnUnitActiveSec=`) and cron jobs the roles and
+playbooks install, on the hosts that get them, plus a `schedules_file` for
+what is set elsewhere (a Proxmox backup job, a CI cron, the distribution's
+own timers). Times are converted from each host's clock zone (`timezones`)
+to `display_timezone`, summer time included, over the next 7 days:
+
+- **every day**: a 24 h band per host, one mark per run, coloured by
+  category (updates, backups, certificates, reports, maintenance), a red
+  line at the current time;
+- **not every day**: the 7 days, weekly and monthly runs in each;
+- **often**: what runs every hour or more often, as a list rather than
+  marks;
+- **overlaps**: a run that starts while another one (with a known
+  `duration`) runs on the same host or the same `target`;
+- every schedule with its rule, its file and line, and its real runs.
+
+How the timers are found, the file's format and the overlap rule:
+[docs/configuration.md](docs/configuration.md#the-schedules-file). A run of
+yours keeps `live_schedules_file` fresh with the real timers (`systemctl
+list-timers --all -o json`) and Proxmox backup jobs (`pvesh get
+/cluster/backup`): the view then shows each timer's real next and last
+run, and Drift lists a timer that runs undescribed, one described that is
+not there, and a backup job missing or on another schedule. `GET
+/api/schedule` gives the view's data as JSON (signed-in user, or the
+`export_token_file` token).
+
 ## Configuration (JSON)
 
 Every key with its type and default, `.cairn-iac.json`, the drift finding
@@ -245,6 +276,8 @@ Every key is optional; paths are relative to the config file.
 | `vcpu_ratio` | vCPU a node may give per declared core, CPU time being shared (`1`; e.g. `4`) |
 | `accepted_findings` | `{finding id: reason}`: drift findings kept on purpose, still listed but not counted, `--check` passes on them (empty) |
 | `renovate_file` | the repository's Renovate config, shown and edited in the Updates view (`renovate.json`; empty: no view) |
+| `schedules_file` | a YAML file in the repository of schedules set outside the roles and playbooks, for the Calendar view (empty: roles and playbooks only) |
+| `timezones`, `display_timezone` | the zone of each host's clock, by host or group, else `default` (`{"default": "UTC"}`); the zone the Calendar shows times in (`UTC`) |
 | `repo_settings` | a JSON file in the repository whose `accepted_findings`, `vcpu_ratio`, `node_capacity`, `required_roles` win over these (`.cairn-iac.json`; empty: none) |
 | `workflow` | words of the change path, see below |
 | `note` | `{title, text}`: an extra card on the overview; `` `code` `` in `text` is shown as code |
@@ -389,6 +422,7 @@ Who may use it is set in the config file only, never from the page:
 | `forge_api`, `forge_repo`, `forge_token_file` | Forgejo/Gitea API (`https://git.example/api/v1`), `owner/repo`, a file holding a token that reads it: open Renovate pull requests in the Updates view (empty: not listed) |
 | `guest_nodes_file` | JSON file saying where each guest runs now (`pvesh get /cluster/resources --type vm --output-format json`, or `{"201": "pve2"}`), refreshed by a timer of yours: it wins over Tofu's `node_name`, which HA and migrations leave behind (empty: the declared nodes) |
 | `forge_ca_file` | CA bundle for the API's certificate (empty: the system's) |
+| `live_schedules_file` | JSON file of the real timers (`systemctl list-timers --all -o json` per host) and Proxmox backup jobs (`pvesh get /cluster/backup`), refreshed by a timer of yours: real next and last runs in the Calendar, gaps in Drift (empty: off) |
 | `ssh_key` | private key for the Git remote, e.g. one already allowed on the repository (`.pub` beside it); empty: generated in `data_dir` |
 | `firewall_lists` | `{in, out}`: list names that receive new rules in a firewall module (`inbound_rules`, `outbound_rules`) |
 | `git` | `{url, branch, push, mode, name, email, commit_prefix, depth}`: remote, branch (`main`), push after each commit (`true`), `mode`: `push` onto the branch, `agit` (Forgejo/Gitea: `refs/for/<branch>` opens a pull request, no API token), `branch` (a new branch per edit, open the pull request yourself); committer identity; commits kept in the clone, as far back as the machine history goes (`200`) |

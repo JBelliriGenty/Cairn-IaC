@@ -1,0 +1,10 @@
+# The nightly backup of each machine's files (Calendar view: a role timer).
+[Unit]
+Description=Nightly backup of the machine's files
+
+[Timer]
+OnCalendar=*-*-* 02:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

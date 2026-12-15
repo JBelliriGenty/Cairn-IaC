@@ -1,0 +1,18 @@
+# Schedules set outside the roles and playbooks, for the Calendar view (README, Calendar).
+schedules:
+  # Set in Proxmox (Datacenter, Backup), not by Ansible.
+  - name: vzdump-nightly
+    hosts: cluster
+    calendar: "02:00"
+    timezone: Europe/Paris
+    vzdump: vzdump-nightly
+    category: backups
+    target: backup-server
+    duration: 30
+    description: Backup of every guest to the backup server
+  # The distribution's own timers: hidden until "System layer" is ticked.
+  - {name: apt-daily, hosts: "all:!printer", calendar: "*-*-* 6,18:00", timer: true, layer: system}
+
+# Facts about schedules found in the repository, by name.
+annotations:
+  backup: {target: backup-server, duration: 20}

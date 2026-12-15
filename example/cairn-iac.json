@@ -3,6 +3,9 @@
   "title": "Example lab",
   "subtitle": "example/",
   "required_roles": ["base"],
+  "schedules_file": "schedules.yml",
+  "timezones": {"proxmox_nodes": "Europe/Paris", "default": "UTC"},
+  "display_timezone": "Europe/Paris",
   "node_capacity": {"pve1": {"cores": 8, "memory": 16, "disk": 200}, "pve2": {"cores": 4, "memory": 10, "disk": 500}},
   "workflow": {
     "workstation": "your laptop",
