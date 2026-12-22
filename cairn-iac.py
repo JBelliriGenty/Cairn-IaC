@@ -939,6 +939,18 @@ def role_calls(tasks):
     return out
 
 
+def task_files(tasks):
+    """The task files an include_tasks / import_tasks of this list names, without ".yml", blocks opened."""
+    out = []
+    for t in task_list(tasks):
+        for k in ("include_tasks", "import_tasks", "ansible.builtin.include_tasks", "ansible.builtin.import_tasks"):
+            a = t.get(k)
+            a = a.get("file") if isinstance(a, dict) else a
+            if isinstance(a, str):
+                out.append(a.split()[0].removesuffix(".yml") if a.strip() else "")
+    return [f for f in out if f]
+
+
 def when_holds(expr, scope):
     """A simple `when:` (var, not var, with | bool, | default(x), | length > 0) against these variables; None when not
     understood (the host is kept)."""
@@ -1135,7 +1147,8 @@ def read_schedules(cfg, repo, groups, ips, playbooks, now=None):
     roles_dir = repo / cfg["roles"]
     role_dirs = sorted(p for p in roles_dir.iterdir() if p.is_dir()) if roles_dir.exists() else []
     # Who runs which part of a role: (host, "") for the whole role, (host, "x") for include_role tasks_from: x only.
-    calls = {}
+    # parts: what each task file of a role runs in turn, its own include_tasks / import_tasks and other roles.
+    calls, parts = {}, {}
     for d in role_dirs:
         try:
             meta = yaml.safe_load((d / "meta/main.yml").read_text(encoding="utf-8")) if (d / "meta/main.yml").is_file() else {}
@@ -1144,9 +1157,11 @@ def read_schedules(cfg, repo, groups, ips, playbooks, now=None):
         deps = [(r if isinstance(r, str) else r.get("role") or r.get("name"), "") for r in (meta or {}).get("dependencies") or []]
         for tf in sorted((d / "tasks").glob("*.yml")):
             try:
-                deps += role_calls(yaml.safe_load(tf.read_text(encoding="utf-8")))
+                tasks = yaml.safe_load(tf.read_text(encoding="utf-8"))
             except yaml.YAMLError:
-                pass
+                continue
+            deps += role_calls(tasks)
+            parts[d.name, tf.stem] = role_calls(tasks) + [(d.name, x) for x in task_files(tasks)]
         calls[d.name] = deps
     runs = {}
     for f in sorted((repo / cfg["playbooks"]).glob("*.yml")):
@@ -1166,8 +1181,8 @@ def read_schedules(cfg, repo, groups, ips, playbooks, now=None):
                     continue
                 seen.add((r, tf))
                 runs.setdefault(r, {}).setdefault(tf, set()).update(resolve_hosts(p["hosts"], groups, allhosts))
-                if not tf:  # ponytail: a whole role is taken to run all its includes, tasks_from parts only themselves
-                    todo += calls.get(r, [])
+                # ponytail: a whole role is taken to run all its files, a tasks_from part itself and what it includes (`when:` not read)
+                todo += parts.get((r, tf), []) if tf else calls.get(r, [])
     found = []  # (name, spec, how, desc, file, line, hosts, when)
     for d in role_dirs:
         role_vars = yaml_vars(d / "vars/main.yml")  # above host_vars in Ansible, below them here only for when:

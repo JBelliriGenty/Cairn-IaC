@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.13.1 (2026-12-22)
+
+- Calendar: a role part run with `tasks_from:` now also runs the task files
+  it includes (`include_tasks`, `import_tasks`, at any depth) and the roles
+  they call. A timer set in such a file was listed as
+  `schedule_no_playbook` although a playbook gives it to its host. A
+  `when:` on the include is not read.
+
 ## 1.13.0 (2026-12-15)
 
 - **Calendar** view: what runs by itself and when. Cairn IaC finds the

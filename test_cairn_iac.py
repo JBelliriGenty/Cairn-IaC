@@ -820,6 +820,21 @@ with tempfile.TemporaryDirectory() as tmp:
     cfgb = ci.load_config(bad / "cairn-iac.json")
     assert "schedules_file:schedules.yml" in {f["id"] for f in ci.collect(cfgb, (cfgb["base"] / cfgb["repo"]).resolve())["findings"]}
 assert 'data-view="schedule"' in page and "renderSchedule" in page
+# 1.13.1: a tasks_from part runs the files it includes in turn; a cycle ends, a missing file is ignored, a file nobody includes stays unplaced
+assert ci.task_files([{"import_tasks": "a.yml"}, {"block": [{"ansible.builtin.include_tasks": {"file": "b.yml"}}]}, {"include_tasks": ""}, {"include_tasks": None}]) == ["a", "b"]
+with tempfile.TemporaryDirectory() as tmp:
+    inc = pathlib.Path(tmp) / "repo"
+    shutil.copytree(HERE / "example", inc)
+    unit = "- copy:\n    dest: /etc/systemd/system/%s.timer\n    content: |\n      [Timer]\n      OnCalendar=04:40\n"
+    tdir = inc / "ansible/roles/parts/tasks"
+    tdir.mkdir(parents=True)
+    for n, body in {"run": "- import_tasks: middle.yml\n- include_tasks: gone.yml\n", "middle": "- block:\n    - include_tasks: {file: leaf.yml}\n",
+                    "leaf": unit % "leaf-cert" + "- import_tasks: run.yml\n", "alone": unit % "alone"}.items():
+        (tdir / f"{n}.yml").write_text(body, encoding="utf-8")
+    (inc / "ansible/playbooks/parts.yml").write_text("- hosts: web\n  tasks:\n    - include_role: {name: parts, tasks_from: run}\n", encoding="utf-8")
+    cfgi = ci.load_config(inc / "cairn-iac.json")
+    ids = {r["id"] for r in ci.collect(cfgi, (cfgi["base"] / cfgi["repo"]).resolve())["schedule"]["records"]}
+    assert {"leaf-cert@web", "alone@?"} <= ids and not {"leaf-cert@?", "alone@web"} & ids, ids
 # second review: month kept, cron day OR weekday refused, category a known word, bad values do not break the page
 assert P("*-12-01 03:00")["months"] == [12] and P("*-13-01 03:00") is None and C("0 1 1 * 0") is None and C("*/0 * * * *") is None and P("*:0/0") is None
 assert ci.category("x", "", 'x" onmouseover="alert(1)') == "other" and ci.category("x", "", "backups") == "backups"
